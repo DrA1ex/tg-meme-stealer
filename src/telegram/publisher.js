@@ -580,6 +580,9 @@ export class SelectionPublisher {
           scope,
           countsTowardsFailureStreak,
           consecutiveFailures,
+          sourceChatId: String(post.chatId),
+          messageId: post.messageId,
+          media: error?.mediaDiagnostics,
           error: error?.message || String(error)
         });
         if (countsTowardsFailureStreak && consecutiveFailures > getMaxConsecutivePostFailures(this.config)) {

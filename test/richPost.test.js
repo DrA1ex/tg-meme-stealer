@@ -251,3 +251,105 @@ test('sendRichPost defers cleanup when the watchdog times out before Telegraf se
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+function imageRejection() {
+  const error = new Error('400: Bad Request: IMAGE_PROCESS_FAILED');
+  error.response = { error_code: 400, description: 'Bad Request: IMAGE_PROCESS_FAILED' };
+  return error;
+}
+
+function imageRecoveryHarness({ failures, album = false, finalError = null }) {
+  const events = [];
+  let downloads = 0;
+  let attempts = 0;
+  const context = { source: 'prefetched', sourceMessagesComplete: true };
+  const makeFiles = () => [
+    { path: `/tmp/${downloads}.jpg`, kind: 'photo', bytes: 42, messageId: 10 },
+    ...(album ? [{ path: `/tmp/${downloads}.mp4`, kind: 'video', bytes: 100, messageId: 11 }] : [])
+  ];
+  const send = async (_chat, media) => {
+    attempts += 1;
+    events.push(['send', album ? media.map((item) => item.media.source) : [media.source]]);
+    if (attempts <= failures) throw imageRejection();
+    if (finalError) throw finalError;
+    return { message_id: 50 };
+  };
+  return {
+    events, context, args: {
+      telegram: { sendPhoto: send, sendMediaGroup: send },
+      chatId: 42,
+      mediaDownloader: {
+        downloadPostMedia: async (_post, options) => {
+          downloads += 1;
+          events.push(['download', options]);
+          return makeFiles();
+        },
+        cleanupFiles: async (files) => events.push(['cleanup', files.map((file) => file.path)]),
+        retainFailedFiles: async (files) => {
+          events.push(['retain', files.map((file) => file.path)]);
+          return ['/tmp/retained.jpg'];
+        }
+      },
+      post: { chatId: -1001, messageId: 10, data: {} },
+      index: 0, templates: { publish: { postCaption: 'Post {{messageId}}' } },
+      mediaContext: context,
+      onBeforeSend: async () => events.push(['sending']),
+      onRetryableError: async () => events.push(['pending']),
+      sleepFn: async (ms) => events.push(['sleep', ms])
+    }
+  };
+}
+
+test('photo rejection retries the same file and clears pending state before retry', async () => {
+  const { args, events, context } = imageRecoveryHarness({ failures: 1 });
+  assert.deepEqual(await sendRichPost(args), { message_id: 50 });
+  assert.deepEqual(events, [
+    ['download', context], ['sending'], ['send', ['/tmp/1.jpg']],
+    ['pending'], ['sleep', 2000], ['sending'], ['send', ['/tmp/1.jpg']],
+    ['cleanup', ['/tmp/1.jpg']]
+  ]);
+});
+
+test('second album rejection refreshes all media without reusing prefetched messages', async () => {
+  const { args, events, context } = imageRecoveryHarness({ failures: 2, album: true });
+  assert.deepEqual(await sendRichPost(args), { message_id: 50 });
+  assert.deepEqual(events, [
+    ['download', context], ['sending'], ['send', ['/tmp/1.jpg', '/tmp/1.mp4']],
+    ['pending'], ['sleep', 2000], ['sending'], ['send', ['/tmp/1.jpg', '/tmp/1.mp4']],
+    ['pending'], ['sleep', 2000], ['download', { source: 'image-recovery' }],
+    ['cleanup', ['/tmp/1.jpg', '/tmp/1.mp4']], ['sending'], ['send', ['/tmp/2.jpg', '/tmp/2.mp4']],
+    ['cleanup', ['/tmp/2.jpg', '/tmp/2.mp4']]
+  ]);
+});
+
+test('exhausted photo recovery retains only the last download and reports diagnostics', async () => {
+  const { args, events } = imageRecoveryHarness({ failures: 3 });
+  await assert.rejects(sendRichPost(args), (error) => {
+    assert.equal(error.mediaDiagnostics.imageFailures, 3);
+    assert.equal(error.mediaDiagnostics.redownloads, 1);
+    assert.deepEqual(error.mediaDiagnostics.retainedPaths, ['/tmp/retained.jpg']);
+    return true;
+  });
+  assert.deepEqual(events.filter(([name]) => name === 'send').length, 3);
+  assert.deepEqual(events.filter(([name]) => name === 'cleanup' || name === 'retain'), [
+    ['cleanup', ['/tmp/1.jpg']], ['retain', ['/tmp/2.jpg']]
+  ]);
+});
+
+test('unrelated Bot API 400 is not retried or retained', async () => {
+  const error = new Error('400: Bad Request: CHAT_NOT_FOUND');
+  error.response = { error_code: 400, description: 'Bad Request: CHAT_NOT_FOUND' };
+  const { args, events } = imageRecoveryHarness({ failures: 0, finalError: error });
+  await assert.rejects(sendRichPost(args), (actual) => actual === error);
+  assert.equal(events.filter(([name]) => name === 'send').length, 1);
+  assert.equal(events.filter(([name]) => name === 'retain' || name === 'pending').length, 0);
+});
+
+test('unknown outcome after photo rejection is not automatically retried', async () => {
+  const error = new Error('unknown delivery outcome');
+  error.indeterminate = true;
+  const { args, events } = imageRecoveryHarness({ failures: 1, finalError: error });
+  await assert.rejects(sendRichPost(args), (actual) => actual === error);
+  assert.equal(events.filter(([name]) => name === 'send').length, 2);
+  assert.equal(events.filter(([name]) => name === 'retain').length, 0);
+});

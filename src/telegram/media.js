@@ -7,6 +7,7 @@ import { getLogger } from '../core/logger.js';
 import { normalizeTelegramPeerId } from './peer.js';
 import { withTelegramRetry } from './retry.js';
 import { TelegramThrottle } from './throttle.js';
+import { inspectPhoto } from './photoDiagnostics.js';
 
 const HISTORY_BATCH_LIMIT = 100;
 
@@ -18,6 +19,7 @@ export class MediaDownloader {
     this.signal = signal;
     this.logger = getLogger('media');
     this.staleCleanupPromise = null;
+    this.lastStaleCleanupAt = 0;
     this.directMessageLookupDisabledPeers = new Set();
   }
 
@@ -113,7 +115,16 @@ export class MediaDownloader {
         }
         if (bytes === 0) throw new SourceMediaNotFoundError(post.chatId, messageId, 'Telegram returned an empty media stream');
 
-        files.push({ path: filePath, kind, tempDir: attemptDir, bytes });
+        const file = { path: filePath, kind, tempDir: attemptDir, bytes, messageId, declaredBytes: declaredBytes || null };
+        if (kind === 'photo') {
+          file.photo = await inspectPhoto(filePath);
+          // The stored size may describe a different Telegram photo variant.
+          // Keep it for diagnosis, but don't treat a mismatch as corruption.
+          if (file.photo.issues.length) this.logger.warn('Suspicious downloaded photo', {
+            chatId: post.chatId, messageId, photo: file.photo, declaredBytes: file.declaredBytes
+          });
+        }
+        files.push(file);
         this.logger.info('Media file downloaded', {
           chatId: post.chatId,
           messageId,
@@ -366,7 +377,20 @@ export class MediaDownloader {
     return deleted;
   }
 
-  async cleanupStaleFiles(mediaDir = path.resolve(this.config.sync.mediaDir), now = Date.now()) {
+  async retainFailedFiles(files) {
+    // All files from downloadPostMedia share a unique attempt directory.
+    // Rename it so periodic retention cleanup never touches live uploads.
+    const directory = files[0]?.tempDir;
+    if (!directory || !files.every((file) => file.tempDir === directory)) return [];
+    const retained = path.join(path.dirname(directory), path.basename(directory).replace(/^publication-/, 'publication-failed-'));
+    if (retained === directory) return [];
+    await fs.rename(directory, retained);
+    const now = new Date();
+    await fs.utimes(retained, now, now).catch(() => {});
+    return files.map((file) => path.join(retained, path.basename(file.path)));
+  }
+
+  async cleanupStaleFiles(mediaDir = path.resolve(this.config.sync.mediaDir), now = Date.now(), { retainedOnly = false } = {}) {
     const maxAgeMs = positiveNumber(this.config.sync?.mediaMaxAgeHours, 24) * 60 * 60 * 1000;
     let entries;
     try {
@@ -377,7 +401,7 @@ export class MediaDownloader {
     }
     let deleted = 0;
     for (const entry of entries) {
-      if (!entry.name.startsWith('publication-')) continue;
+      if (!entry.name.startsWith(retainedOnly ? 'publication-failed-' : 'publication-')) continue;
       const entryPath = path.join(mediaDir, entry.name);
       try {
         const stat = await fs.stat(entryPath);
@@ -393,10 +417,15 @@ export class MediaDownloader {
   }
 
   ensureStaleCleanup(mediaDir) {
-    this.staleCleanupPromise ||= this.cleanupStaleFiles(mediaDir).catch((error) => {
-      this.logger.warn('Stale media cleanup failed', { error: error?.message || String(error) });
-      return 0;
-    });
+    const now = Date.now();
+    if (!this.staleCleanupPromise || now - this.lastStaleCleanupAt >= 60 * 60 * 1000) {
+      const retainedOnly = this.staleCleanupPromise !== null;
+      this.lastStaleCleanupAt = now;
+      this.staleCleanupPromise = this.cleanupStaleFiles(mediaDir, now, { retainedOnly }).catch((error) => {
+        this.logger.warn('Stale media cleanup failed', { error: error?.message || String(error) });
+        return 0;
+      });
+    }
     return this.staleCleanupPromise;
   }
 }

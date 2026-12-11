@@ -1,4 +1,4 @@
-import { htmlPre } from './html.js';
+import { escapeHtml, htmlPre } from './html.js';
 import { formatTable } from './table.js';
 
 export function formatPublications(publications) {
@@ -47,11 +47,25 @@ export function formatPublicationPosts(publication, posts) {
     author: trim(row.author || '', 28)
   }));
 
-  return htmlPre([
+  const summary = htmlPre([
     ...lines,
     '',
     formatTable(tableRows, ['pos', 'message', 'likes', 'dislikes', 'sent', 'bot', 'author'])
   ].join('\n'));
+  const failed = rows.filter((row) => row.sendState === 'failed' || row.lastError);
+  if (!failed.length) return summary;
+  const details = failed.map((row) => {
+    const chat = String(row.chatId || '');
+    const message = String(row.messageId || '');
+    const link = /^-100\d+$/.test(chat) && /^\d+$/.test(message)
+      ? `<a href="https://t.me/c/${chat.slice(4)}/${message}">source</a>`
+      : escapeHtml(`${chat}:${message}`);
+    const status = escapeHtml(row.sendState || 'unknown');
+    const attempts = escapeHtml(row.attemptCount ?? 0);
+    const error = escapeHtml(trim(row.lastError || row.lastErrorCode || 'unknown error', 160));
+    return `#${escapeHtml(row.position)} ${status} (${attempts} attempts), ${link}: ${error}`;
+  });
+  return [summary, '<b>Post errors</b>', ...details].join('\n');
 }
 
 function formatProgress(row) {
