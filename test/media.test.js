@@ -625,3 +625,22 @@ test('MediaDownloader does not hide definitive source errors behind history fall
   );
   assert.equal(historyCalls, 0);
 });
+
+test('retained failed media expires without touching active publication directories', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tg-memes-retention-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const attempt = await fs.mkdtemp(path.join(dir, 'publication-'));
+  const file = path.join(attempt, '1.jpg');
+  await fs.writeFile(file, 'photo');
+  const downloader = new MediaDownloader({ client: {}, config: { sync: { mediaDir: dir, mediaMaxAgeHours: 24 } } });
+  const retained = await downloader.retainFailedFiles([{ path: file, tempDir: attempt }]);
+  assert.equal(await fs.readFile(retained[0], 'utf8'), 'photo');
+  await assert.rejects(fs.access(file));
+  const active = await fs.mkdtemp(path.join(dir, 'publication-'));
+  const old = new Date(Date.now() - 25 * 60 * 60 * 1000);
+  await fs.utimes(path.dirname(retained[0]), old, old);
+  await fs.utimes(active, old, old);
+  assert.equal(await downloader.cleanupStaleFiles(dir, Date.now(), { retainedOnly: true }), 1);
+  await assert.rejects(fs.access(retained[0]));
+  await fs.access(active);
+});
